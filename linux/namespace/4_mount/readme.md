@@ -2,7 +2,7 @@
 
 > 本节代码：[main.c](./main.c)
 > 上一节：[3. PID Namespace](../3_pid/readme.md)
-> 下一节：User Namespace（待完成）
+> 下一节：[5. 仿 Docker 沙箱](../5_docker/readme.md)
 
 ## 实验目标
 
@@ -489,4 +489,4 @@ exit
 
 ## 下一节
 
-User namespace（`CLONE_NEWUSER`）：隔离用户和权限，使普通用户也能在自己的 namespace 内拥有 root 权限。
+[5. 仿 Docker 沙箱](../5_docker/readme.md)：组合 UTS、IPC、PID、Mount、Network namespace，构造 BusyBox rootfs，并用 `pivot_root` 进入独立沙箱。
