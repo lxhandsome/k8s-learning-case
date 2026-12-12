@@ -31,6 +31,46 @@ ip link set lo up
 
 宿主机上的 `eth0`、`docker0`、其他 veth 在容器内都看不到。
 
+### 网络设备：网卡、lo、veth、bridge
+
+Linux 中的“网卡”是一个宽泛概念：**任何能收发数据包的网络接口都叫 net_device**，不一定对应物理硬件。
+
+| 设备 | 是什么 | 在容器网络中的角色 |
+|------|--------|--------------------|
+| 物理网卡 | 由硬件驱动支持，有 MAC、队列、中断，如 `eth0`、`ens33`、`wlan0` | 通常留在宿主机；容器一般使用 veth，不直接占用物理网卡 |
+| `lo` | 回环设备，纯软件；每个 network namespace 都自带一块，默认 down | 容器内的 `127.0.0.1`；不同 namespace 的 lo 互不相通 |
+| `veth` | 成对出现的虚拟以太网设备，相当于一根虚拟网线 | 一端放容器（通常改名 `eth0`），另一端留宿主机或接网桥 |
+| `bridge` | 虚拟二层交换机，如 `docker0` | 连接多个容器的 veth 宿主机端，负责转发以太网帧 |
+
+补充：
+
+- 设备属于且只属于一个 network namespace；把物理网卡移入容器，宿主机就看不到它了
+- 接口名在 namespace 内独立，所以宿主机和容器可以都有 `eth0`
+- `ip link` 看设备本身（MAC、MTU、UP/DOWN），`ip addr` 看设备上的 IP 地址
+- 除了 veth，还有 `tun/tap`、`macvlan`、`ipvlan`、`dummy`、`vlan`、`bond` 等虚拟设备，适用于不同场景
+
+**物理网卡**：真正连到外部网络的硬件接口。容器一般通过 veth/网桥获得网络，而不是把宿主机的物理网卡直接移进去；如果确实要移入，宿主机就失去这块网卡。需要容器拥有独立 MAC/IP 时，常用 `macvlan`/`ipvlan` 在物理网卡上创建虚拟接口。
+
+**lo（loopback）**：完全在本机内部回环的虚拟接口，不经过任何硬件。每个 network namespace 都自动拥有一块 lo，但默认是 down。启用后通常自动带有 `127.0.0.1/8` 和 `::1/128`。
+
+- 访问 `127.0.0.1` 的数据包不会离开当前 network namespace
+- 所以容器里的 `127.0.0.1` 不是宿主机的 `127.0.0.1`
+- 同一 Pod 的多个容器共享 network namespace，因此共享 lo，可以通过 localhost 通信
+
+**veth**：Virtual Ethernet，成对创建。它不是一个“单块虚拟网卡”，而是两端：
+
+```text
+vethA  <======>  vethB
+```
+
+- 从 vethA 发出的帧，会从 vethB 收到，反之亦然
+- 两端可以分别放在不同的 network namespace 中
+- 每个 veth 端有自己的 MAC 地址，默认 MTU 1500
+- 通常一端在容器里改名 `eth0`，另一端在宿主机上接网桥
+- 删除一端或销毁它所在的 namespace，对端也会被删除
+
+**bridge**：虚拟二层交换机，例如 Docker 的 `docker0`。它维护 MAC 地址表，把帧转发到对应端口。容器 veth 的宿主机端通常“插”在网桥上；网桥本身可以配置 IP，作为容器的默认网关。
+
 ### veth pair：一根虚拟网线
 
 veth 是成对出现的虚拟网卡：
@@ -269,6 +309,176 @@ Docker 的默认 bridge 网络大致多做这几步：
 K8s 则把第 1～6 步交给 CNI 插件；不同插件可能使用 bridge、veth、IPIP、VXLAN、BGP 或 eBPF。
 
 > 这些操作会修改宿主机的网桥、路由和防火墙，本案例没有自动执行。需要在测试环境实验时，注意准备好清理命令。
+
+## 深入：docker0 与 Linux bridge
+
+### 普通交换机在做什么？
+
+交换机是工作在 **OSI 第二层（数据链路层）** 的多端口设备，处理的是以太网帧和 MAC 地址。
+
+它的核心工作：
+
+1. **学习**：从某个端口收到帧时，记录“源 MAC 地址 → 这个端口”，写入 MAC 地址表（FDB/CAM 表）
+2. **查表转发**：收到单播帧时，查目的 MAC：
+   - 表里有：只从对应端口发出
+   - 表里没有（未知单播）：向除入口外的所有端口泛洪
+3. **广播/组播**：向所有端口泛洪（VLAN 范围内）
+4. **老化**：MAC 表项长时间不用会被删除，适应设备迁移
+5. **避免环路**：用 STP/RSTP 等协议阻断冗余链路
+
+交换机和集线器（hub）的区别：
+
+- hub：收到什么就从所有端口复制出去，所有设备共享带宽和冲突域
+- switch：按 MAC 定向转发，每个端口有独立带宽
+
+交换机和路由器的区别：
+
+- 交换机在同一 IP 子网/广播域内按 MAC 转发
+- 跨子网需要路由器（或三层交换机）按 IP 路由
+
+### Linux bridge：内核里的软件交换机
+
+`docker0` 就是一个 Linux bridge，它是内核 `bridge` 模块创建的**虚拟网络设备**，功能上等价于一台软件交换机。
+
+```text
+容器 A eth0                         宿主机 namespace
+   │                                    ┌──────────────────┐
+   └── vethA 端 ── veth pair ── vethA' ─┤ docker0 (bridge) │
+容器 B eth0                             │ 172.17.0.1/16    │
+   │                                    │   ├── vethB'    │
+   └── vethB 端 ── veth pair ── vethB' ─┤   └── ...        │
+                                        └────────┬─────────┘
+                                                 │
+                                           宿主机 eth0
+                                           （NAT 后出网）
+```
+
+对应关系：
+
+| 物理交换机 | Linux bridge |
+|------------|--------------|
+| RJ45 端口 | veth 宿主机端等 net_device |
+| 硬件 ASIC 转发 | 内核软件转发 |
+| CAM/MAC 表 | 软件 FDB（`bridge fdb`） |
+| 交换机管理 IP | bridge 设备自身的 IP（如 `docker0`） |
+| STP | 内核 STP（Docker 通常关闭） |
+| VLAN | `bridge vlan` / VLAN filtering |
+
+创建和查看：
+
+```bash
+# 创建一个网桥
+ip link add docker0 type bridge
+ip addr add 172.17.0.1/16 dev docker0
+ip link set docker0 up
+
+# 把 veth 宿主机端挂到网桥
+ip link set vethX master docker0
+ip link set vethX up
+
+# 查看
+ip link show type bridge
+ip link show master docker0
+bridge link show master docker0
+bridge fdb show dev docker0
+```
+
+### 帧是怎么走的？
+
+**容器 A → 容器 B（同网段）**
+
+1. A 发 ARP 广播询问 B 的 MAC
+2. 广播帧从 A 的 eth0 出发，经 veth pair 到达宿主机端
+3. bridge 把广播帧泛洪到其他端口（包括 B）
+4. B 回复 ARP，bridge 学习到 A、B 的 MAC 分别对应哪个端口
+5. 之后 A → B 的单播帧只从 B 所在端口发出
+
+这就是二层交换：**A 和 B 的流量不需要经过宿主机的 IP 路由/NAT**。
+
+**容器 A → 外网**
+
+1. A 的默认路由是 `via 172.17.0.1`（docker0）
+2. A 用 ARP 获取 docker0 的 MAC，把帧发给网桥
+3. bridge 发现目的 MAC 是自己，把帧交给宿主机的 IP 协议栈
+4. 宿主机查路由，通过自己的 `eth0` 发出
+5. iptables 在 POSTROUTING 做 MASQUERADE，把源地址换成宿主机 IP
+6. 返回包按 conntrack 反向转换，回到容器
+
+所以：
+
+- **bridge 负责二层转发**
+- **宿主机 IP 栈负责三层路由**
+- **iptables/nftables 负责 NAT**
+- 三者配合，才构成 Docker 的默认网络
+
+### 它是怎么实现出来的？
+
+Linux bridge 是内核网络子系统的一部分：
+
+- 加载 `bridge` 模块后，内核可以创建 `net_bridge` 对象
+- 每个 bridge 有一个软件 FDB（`net_bridge_fdb_entry`），记录 MAC → 端口
+- 每个桥接端口是 `net_bridge_port`，对应一个 net_device
+- 帧进入端口时，内核在网络层处理之前调用 bridge 的接收钩子（`br_handle_frame`）
+- bridge 解析以太网头，学习源 MAC，查 FDB，然后调用 `dev_queue_xmit()` 从目标端口发出
+- 目的 MAC 是 bridge 自己时，帧交给本机 IP 协议栈
+- bridge 设备本身也是 net_device，可以配置 IP、MAC、MTU，出现在 `ip link` 中
+
+这完全是软件路径，占用 CPU。高性能场景会用：
+- eBPF/XDP
+- OVS（Open vSwitch）
+- SR-IOV / DPDK
+- 云厂商的虚拟交换机卸载
+
+Kubernetes 里，不同 CNI 插件可能：
+- 使用 Linux bridge（如一些简单 bridge 插件、`cni0`）
+- 使用纯 veth + 路由（Calico 的某些模式）
+- 使用 eBPF（Cilium）
+- 使用 VXLAN/IPIP 等隧道
+
+## veth 的生命周期与清理
+
+7_net 的 veth 一端在容器 network namespace，一端在宿主机。容器退出后：
+
+1. 如果容器 network namespace 中已经没有任何进程，namespace 被销毁
+2. namespace 内的网络设备被 unregister
+3. veth 是成对的，一端 unregister 会删除对端
+4. 宿主机端的 veth 及其 IP 地址、路由、bridge 端口一起消失
+
+所以正常情况下，宿主机端的 veth 会被内核自动清理，不需要手动执行 `ip addr del` 或 `ip link del`。
+
+但以下资源不会被自动清理：
+
+| 资源 | 是否自动清理 |
+|------|--------------|
+| 匿名 network namespace + veth pair | 是，最后一个进程退出后 |
+| 命名 network namespace（`ip netns add`） | 否，需要 `ip netns delete` |
+| 两端都在宿主机的 veth | 否 |
+| bridge（如 docker0）及其 IP | 否，bridge 是持久对象 |
+| iptables/NAT 规则 | 否，需要运行时/CNI 清理 |
+| IPAM 地址分配记录 | 否，需要 CNI DEL |
+| 容器内仍有后台进程 | 否，namespace 仍存活，veth 也保留 |
+
+代码里仍然保留 `cleanup_veth()`，原因是：
+
+- 处理失败路径：veth 创建后还没移进容器就出错
+- 容器里可能还有后台进程，network namespace 没有被销毁
+- 显式清理更容易理解和排查
+
+查看是否残留：
+
+```bash
+ip link show | grep -E 'veth|vp[0-9]'
+ip -d link show <host_if>   # 查看 veth peer 信息
+bridge link show
+```
+
+有残留时：
+
+```bash
+sudo ip link del <host_if>
+```
+
+> Docker/CNI 的 veth 通常由运行时和 CNI DEL 清理；内核只负责 namespace 销毁时的设备回收，不负责 bridge、iptables、IPAM 等运行时资源。
 
 ## 常见问题
 

@@ -210,6 +210,42 @@ fork();  // 子进程成为新 PID namespace 的 PID 1
 
 > 补充：单次 `clone(CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNS | ...)` 也是允许的，内核会保证 user namespace 先创建。本案例拆成两阶段，是为了把每一步单独打印出来，方便观察。
 
+### unshare、clone、setns 的区别
+
+| 系统调用 | 是否创建新 namespace | 谁进入新 namespace | 典型场景 |
+|----------|----------------------|--------------------|----------|
+| `clone()` | 是 | 新创建的子进程 | 启动容器 init 进程 |
+| `unshare()` | 是 | 调用者本身（PID namespace 例外） | 在已运行进程中创建并切换到新 namespace |
+| `setns()` | 否，加入已存在的 namespace | 调用者本身（PID namespace 例外） | `nsenter`、`docker exec`、`ip netns exec` |
+
+所以更准确的说法是：
+
+- **`unshare()` 不是“重新绑定已有 namespace”**，而是创建新的 namespace 实例，并让调用者切换到新实例
+- **`setns()` 才是“加入一个已经存在的 namespace”**
+- **`clone()` 是创建新进程，并把子进程放进新 namespace**
+
+PID namespace 是特例：
+
+- `unshare(CLONE_NEWPID)` 只修改“之后创建的子进程使用哪个 PID namespace”，调用者仍留在旧 PID namespace
+- 所以必须再 `fork()`，fork 出的子进程才成为新 PID namespace 的 PID 1
+- `setns()` 进入 PID namespace 时同理，只影响之后的子进程
+
+常用命令对应关系：
+
+```bash
+# 创建新的 UTS namespace 并进入 bash
+sudo unshare --uts bash
+
+# 创建新的 mount namespace
+sudo unshare --mount --propagation private bash
+
+# 创建新的 PID namespace：--fork 必须有
+sudo unshare --pid --fork bash
+
+# 加入一个已经存在的 network namespace（内部使用 setns）
+sudo nsenter -t <进程PID> -n ip addr
+```
+
 ### 4. PID namespace 与 fork
 
 `unshare(CLONE_NEWPID)` 只影响**之后创建的子进程**，调用者本身仍留在旧 PID namespace。所以代码随后 `fork()`：
