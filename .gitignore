@@ -7,3 +7,10 @@
 !/linux/namespace/**/
 !/linux/namespace/**/*.md
 !/linux/namespace/**/*.c
+
+# linux/cgroup 下只保留 Markdown 文档与 C 源码，其余文件一律不提交
+/linux/cgroup/**
+!/linux/cgroup/
+!/linux/cgroup/**/
+!/linux/cgroup/**/*.md
+!/linux/cgroup/**/*.c

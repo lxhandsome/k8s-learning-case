@@ -502,4 +502,4 @@ sudo ip link del <host_if>
 
 ## 下一节
 
-CGroup / CNI：资源限制（CPU、内存、PID 数）以及更接近 Kubernetes 的容器网络实现。
+[Linux CGroup 学习笔记](../../cgroup/readme.md)：资源限制（CPU、内存、块设备 I/O、PID 数）与 Kubernetes 的对应关系。
